@@ -1,0 +1,16 @@
+{
+  "app": "stripe",
+  "event_type": "invoice.payment_failed",
+  "sample_payload": {
+    "id": "evt_1001",
+    "type": "invoice.payment_failed",
+    "data": {
+      "object": {
+        "customer_email": "billing@clientcorp.com",
+        "amount_due": 15000,
+        "currency": "usd",
+        "hosted_invoice_url": "https://invoice.stripe.com/i/test_123"
+      }
+    }
+  }
+}

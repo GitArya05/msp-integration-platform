@@ -1,0 +1,13 @@
+{
+  "app": "slack",
+  "action": "post_message",
+  "headers": {
+    "Authorization": "Bearer <api_token>",
+    "Content-Type": "application/json"
+  },
+  "payload_schema": {
+    "channel": "#ops-alerts",
+    "text": "Formatted alert string",
+    "severity": "high | medium | low"
+  }
+}
