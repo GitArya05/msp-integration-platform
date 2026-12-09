@@ -1,0 +1,241 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'MSP AI Platform - Isolated Multi-Tenant Integration Microservice'
+
+
+Parameters:
+  TenantId:
+    Type: String
+    Description: Unique tenant identifier (e.g., acme)
+  ConnectorId:
+    Type: String
+    Description: Unique connector identifier (e.g., stripe-slack-01)
+  ArtifactBucket:
+    Type: String
+    Description: S3 bucket holding verified Lambda zip artifacts
+  ArtifactKey:
+    Type: String
+    Description: S3 object key for the connector zip
+  TargetEndpointUrl:
+    Type: String
+    Description: Destination SaaS API / Mock Slack receiver URL
+  InitialApiToken:
+    Type: String
+    NoEcho: true
+    Default: "valid-token-v1"
+
+
+Resources:
+  TenantDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "msp-${TenantId}-${ConnectorId}-dlq"
+      MessageRetentionPeriod: 1209600
+      Tags:
+Key: TenantID
+          Value: !Ref TenantId
+Key: ConnectorID
+          Value: !Ref ConnectorId
+Key: ManagedBy
+          Value: MSP-AI-Platform
+
+
+  TenantQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "msp-${TenantId}-${ConnectorId}-queue"
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TenantDLQ.Arn
+        maxReceiveCount: 2
+      Tags:
+Key: TenantID
+          Value: !Ref TenantId
+Key: ConnectorID
+          Value: !Ref ConnectorId
+Key: ManagedBy
+          Value: MSP-AI-Platform
+
+
+  TenantStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "msp-${TenantId}-${ConnectorId}-state"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+AttributeName: event_id
+          AttributeType: S
+      KeySchema:
+AttributeName: event_id
+          KeyType: HASH
+      Tags:
+Key: TenantID
+          Value: !Ref TenantId
+Key: ConnectorID
+          Value: !Ref ConnectorId
+Key: ManagedBy
+          Value: MSP-AI-Platform
+
+
+  TenantSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "msp/${TenantId}/${ConnectorId}/credentials"
+      Description: !Sub "Managed SaaS API token for ${TenantId}/${ConnectorId}"
+      SecretString: !Sub '{"api_token": "${InitialApiToken}"}'
+      Tags:
+Key: TenantID
+          Value: !Ref TenantId
+Key: ConnectorID
+          Value: !Ref ConnectorId
+Key: ManagedBy
+          Value: MSP-AI-Platform
+
+
+  ConnectorExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+PolicyName: TenantIsolatedAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+Effect: Allow
+                Action:
+logs:CreateLogGroup
+logs:CreateLogStream
+logs:PutLogEvents
+                Resource: "*"
+Effect: Allow
+                Action:
+sqs:ReceiveMessage
+sqs:DeleteMessage
+sqs:GetQueueAttributes
+                Resource: !GetAtt TenantQueue.Arn
+Effect: Allow
+                Action:
+dynamodb:GetItem
+dynamodb:PutItem
+                Resource: !GetAtt TenantStateTable.Arn
+Effect: Allow
+                Action:
+secretsmanager:GetSecretValue
+                Resource: !Ref TenantSecret
+
+
+  TenantConnectorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "msp-${TenantId}-${ConnectorId}-fn"
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt ConnectorExecutionRole.Arn
+      Timeout: 30
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref ArtifactKey
+      Environment:
+        Variables:
+          TENANT_ID: !Ref TenantId
+          CONNECTOR_ID: !Ref ConnectorId
+          SECRET_ARN: !Ref TenantSecret
+          STATE_TABLE: !Ref TenantStateTable
+          TARGET_URL: !Ref TargetEndpointUrl
+      Tags:
+Key: TenantID
+          Value: !Ref TenantId
+Key: ConnectorID
+          Value: !Ref ConnectorId
+Key: ManagedBy
+          Value: MSP-AI-Platform
+
+
+  LambdaSQSMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt TenantQueue.Arn
+      FunctionName: !GetAtt TenantConnectorLambda.Arn
+      BatchSize: 1
+
+
+  ApiGatewayToSqsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+PolicyName: SendToTenantQueue
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt TenantQueue.Arn
+
+
+  TenantHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "msp-${TenantId}-${ConnectorId}-api"
+      ProtocolType: HTTP
+      Tags:
+        TenantID: !Ref TenantId
+        ConnectorID: !Ref ConnectorId
+
+
+  SqsIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TenantHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationSubtype: SQS-SendMessage
+      CredentialsArn: !GetAtt ApiGatewayToSqsRole.Arn
+      PayloadFormatVersion: '1.0'
+      RequestParameters:
+        QueueUrl: !Ref TenantQueue
+        MessageBody: "$request.body"
+
+
+  WebhookRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TenantHttpApi
+      RouteKey: "POST /webhook"
+      Target: !Sub "integrations/${SqsIntegration}"
+
+
+  DefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref TenantHttpApi
+      StageName: "$default"
+      AutoDeploy: true
+
+
+Outputs:
+  WebhookUrl:
+    Value: !Sub "https://${TenantHttpApi}.execute-api.${AWS::Region}.amazonaws.com/webhook"
+  QueueUrl:
+    Value: !Ref TenantQueue
+  QueueArn:
+    Value: !GetAtt TenantQueue.Arn
+  DlqUrl:
+    Value: !Ref TenantDLQ
+  DlqArn:
+    Value: !GetAtt TenantDLQ.Arn
+  LambdaName:
+    Value: !Ref TenantConnectorLambda
+  SecretArn:
+    Value: !Ref TenantSecret
+    
