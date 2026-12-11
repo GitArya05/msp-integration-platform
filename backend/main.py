@@ -5,7 +5,6 @@ from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-
 from config import settings
 from services.intent_resolver import resolve_intent
 from services.build_agent import generate_and_verify_connector
@@ -13,9 +12,7 @@ from services.deployer import deploy_tenant_stack
 from services.guardian_agent import heal_auth_401, heal_schema_drift
 from services.metering import record_usage, get_billing_summary, export_billing_csv
 
-
 app = FastAPI(title="MSP Autonomous Integration Platform")
-
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,7 +20,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
 
 # Runtime state store for demo/dashboard tracking
 CONNECTORS = {}
@@ -54,6 +50,20 @@ def health():
     return {"status": "ok", "demo_mode": settings.DEMO_MODE, "region": settings.AWS_REGION}
 
 
+@app.get("/api/state")
+def get_state():
+    return {
+        "connectors": list(CONNECTORS.values()),
+        "active_token_version": ACTIVE_SAAS_TOKEN["version"],
+        "slack_messages": MOCK_SLACK_INBOX,
+    }
+
+
+@app.get("/api/usage")
+def get_usage():
+    return get_billing_summary()
+
+
 # --- STEP 1: INTENT & GUARDRAILS ---
 @app.post("/api/resolve-intent")
 def api_resolve_intent(req: PromptRequest):
@@ -66,10 +76,8 @@ def api_build_and_deploy(req: DeployRequest):
     build_res = generate_and_verify_connector(req.resolved_spec)
     record_usage(req.tenant_id, req.connector_id, "NOVA_ACT_VERIFY")
 
-
     deploy_res = deploy_tenant_stack(req.tenant_id, req.connector_id, build_res["zip_path"])
     record_usage(req.tenant_id, req.connector_id, "LAMBDA_DEPLOY")
-
 
     key = f"{req.tenant_id}:{req.connector_id}"
     CONNECTORS[key] = {
@@ -100,7 +108,6 @@ async def trigger_webhook(req: WebhookTestRequest):
     if not conn:
         raise HTTPException(status_code=404, detail="Deploy a connector first.")
 
-
     event_id = f"evt_{str(uuid.uuid4())[:6]}"
     if req.simulate_schema_drift:
         payload = {
@@ -127,16 +134,13 @@ async def trigger_webhook(req: WebhookTestRequest):
             },
         }
 
-
     record_usage(req.tenant_id, req.connector_id, "API_EXECUTION")
-
 
     # Live AWS Mode: forward straight to deployed API Gateway -> SQS -> Lambda
     if not settings.DEMO_MODE and conn["mode"] == "LIVE_AWS":
         async with httpx.AsyncClient() as client:
             res = await client.post(conn["webhook_url"], json=payload, timeout=10)
         return {"dispatched": True, "mode": "LIVE_AWS", "status_code": res.status_code, "payload": payload}
-
 
     # Demo Mode simulation of SQS -> Lambda execution
     return _execute_demo_pipeline(conn, payload)
@@ -149,7 +153,6 @@ def _execute_demo_pipeline(conn: dict, payload: dict):
         conn["dlq_messages"].append({"payload": payload, "error": "HTTP 401 Unauthorized - Expired SaaS Token"})
         return {"status": "MOVED_TO_DLQ", "error": "401 Unauthorized", "dlq_depth": len(conn["dlq_messages"])}
 
-
     # 2. Check schema parsing (simulates KeyError unless already patched)
     invoice = payload["data"]["object"]
     has_patch = 'invoice.get("billing_total_cents"' in conn["code"]
@@ -157,7 +160,6 @@ def _execute_demo_pipeline(conn: dict, payload: dict):
         conn["health"] = "DEGRADED (KeyError: 'amount_due')"
         conn["dlq_messages"].append({"payload": payload, "error": "KeyError: 'amount_due' (API Schema Drift)"})
         return {"status": "MOVED_TO_DLQ", "error": "KeyError: 'amount_due'", "dlq_depth": len(conn["dlq_messages"])}
-
 
     cents = invoice.get("amount_due") or invoice.get("billing_total_cents", 0)
     MOCK_SLACK_INBOX.insert(0, {
@@ -187,13 +189,10 @@ def trigger_guardian_heal(tenant_id: str, connector_id: str):
     if not conn:
         raise HTTPException(status_code=404, detail="Connector not found.")
 
-
     if not conn["dlq_messages"] and conn["token_version"] == ACTIVE_SAAS_TOKEN["version"]:
         return {"healed": False, "message": "Connector is healthy; no DLQ messages to heal."}
 
-
     last_err = conn["dlq_messages"][-1]["error"] if conn["dlq_messages"] else "HTTP 401 Unauthorized"
-
 
     if "401" in last_err or conn["token_version"] != ACTIVE_SAAS_TOKEN["version"]:
         result = heal_auth_401(conn, ACTIVE_SAAS_TOKEN["token"])
@@ -205,7 +204,6 @@ def trigger_guardian_heal(tenant_id: str, connector_id: str):
         conn["code"] = result["patched_code"]
         record_usage(tenant_id, connector_id, "SELF_HEAL_CODE_PATCH")
 
-
     # Replay all held DLQ messages (Zero Data Loss!)
     replayed = 0
     if settings.DEMO_MODE:
@@ -216,7 +214,6 @@ def trigger_guardian_heal(tenant_id: str, connector_id: str):
             replayed += 1
         if replayed:
             record_usage(tenant_id, connector_id, "SQS_DLQ_REDRIVE", units=replayed)
-
 
     conn["health"] = "HEALTHY"
     entry = {"timestamp": time.strftime("%H:%M:%S"), "replayed": replayed, **result}
